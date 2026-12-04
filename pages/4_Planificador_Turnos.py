@@ -1,11 +1,13 @@
 import copy
 import datetime as dt
+import html
 import io
 import json
 import re
 import unicodedata
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 import pandas as pd
 import streamlit as st
 
@@ -80,6 +82,8 @@ DEFAULT_RULES = {
     "max_consecutive": 7,
     "rotate_after_off": True,
     "auto_assign_at": True,
+    "avoid_at_on_cap": True,
+    "use_equity": True,
 }
 
 SEED_EMPLOYEES = [
@@ -141,6 +145,10 @@ SEED_WEEK_RAW = {
     "11824": ["11:00-18:00", "11:00-18:00", "11:00-18:00", "11:00-18:00", "L", "03:00-10:00", "03:00-10:00"],
     "11200": ["08:00-17:00", "08:00-17:00", "08:00-17:00", "08:00-17:00", "08:00-17:00", "08:00-17:00", "L"],
 }
+
+
+def esc(text):
+    return html.escape(str(text or ""), quote=True)
 
 
 def strip_accents(text):
@@ -244,6 +252,13 @@ def is_tech_no_at(shift_code):
     if not m:
         return False
     return int(m.group(1)) == 19 and int(m.group(2)) == 0
+
+
+def is_night_shift(cell):
+    if not is_work_shift(cell):
+        return False
+    s_min = cell.get("start_min", 0)
+    return s_min >= 18 * 60 or s_min < 4 * 60
 
 
 def covers_shift_window(cell, target_shift):
@@ -388,6 +403,9 @@ def init_state():
         st.session_state["role_configs"] = copy.deepcopy(DEFAULT_ROLE_CONFIGS)
     if "rules" not in st.session_state:
         st.session_state["rules"] = copy.deepcopy(DEFAULT_RULES)
+    else:
+        for k, v in DEFAULT_RULES.items():
+            st.session_state["rules"].setdefault(k, v)
     if "scheduled_novedades" not in st.session_state:
         st.session_state["scheduled_novedades"] = []
     if "rerotate_offset" not in st.session_state:
@@ -398,21 +416,47 @@ def init_state():
         st.session_state["preview_draft_week"] = None
     if "preview_draft_sig" not in st.session_state:
         st.session_state["preview_draft_sig"] = None
+    if "preview_dirty" not in st.session_state:
+        st.session_state["preview_dirty"] = False
+    if "undo_stack" not in st.session_state:
+        st.session_state["undo_stack"] = []
+
+
+def push_undo(action_label):
+    snap = {
+        "label": action_label,
+        "weeks": copy.deepcopy(st.session_state["weeks"]),
+        "active_week_idx": st.session_state["active_week_idx"],
+        "scheduled_novedades": copy.deepcopy(st.session_state["scheduled_novedades"]),
+    }
+    stack = st.session_state["undo_stack"]
+    stack.append(snap)
+    if len(stack) > 15:
+        stack.pop(0)
+
+
+def pop_undo():
+    stack = st.session_state["undo_stack"]
+    if not stack:
+        return None
+    snap = stack.pop()
+    st.session_state["weeks"] = snap["weeks"]
+    st.session_state["active_week_idx"] = snap["active_week_idx"]
+    st.session_state["scheduled_novedades"] = snap["scheduled_novedades"]
+    st.session_state["preview_draft_week"] = None
+    st.session_state["preview_draft_sig"] = None
+    st.session_state["preview_dirty"] = False
+    return snap["label"]
+
+
+def sync_rule_callback(rule_key, src_key, mirror_key=None):
+    val = st.session_state[src_key]
+    st.session_state["rules"][rule_key] = val
+    if mirror_key and mirror_key in st.session_state:
+        st.session_state[mirror_key] = val
 
 
 def sync_widget_state_to_configs():
-    rules = st.session_state["rules"]
-    for rk, wk in [
-        ("min_rest_between", "t4_min_rest_between"),
-        ("min_rest_off", "t4_min_rest_off"),
-        ("min_work_between_off", "t4_min_work"),
-        ("max_consecutive", "t4_max_cons"),
-        ("rotate_after_off", "t4_rot_off"),
-        ("auto_assign_at", "t4_auto_at"),
-    ]:
-        if wk in st.session_state:
-            rules[rk] = st.session_state[wk]
-
     role_configs = st.session_state["role_configs"]
     for cargo, cfg in role_configs.items():
         for s in get_all_cargo_shifts(cfg):
@@ -425,6 +469,28 @@ def sync_widget_state_to_configs():
                 cfg.setdefault("saturday_targets", {})[s] = int(st.session_state[k_sat])
             if k_sun in st.session_state:
                 cfg.setdefault("sunday_targets", {})[s] = int(st.session_state[k_sun])
+
+
+def compute_employee_equity(history_weeks, employees):
+    stats = {}
+    for emp in employees:
+        eid = emp["id"]
+        stats[eid] = {"weekend_offs": 0, "night_shifts": 0, "at_shifts": 0, "total_offs": 0}
+    for w in history_weeks or []:
+        assigns = w.get("assignments", {})
+        for emp in employees:
+            eid = emp["id"]
+            row = assigns.get(eid, [])
+            for d_idx, c in enumerate(row[:7]):
+                if c.get("base") == "L":
+                    stats[eid]["total_offs"] += 1
+                    if d_idx in (5, 6):
+                        stats[eid]["weekend_offs"] += 1
+                if c.get("is_at"):
+                    stats[eid]["at_shifts"] += 1
+                if is_night_shift(c):
+                    stats[eid]["night_shifts"] += 1
+    return stats
 
 
 def apply_novedad_to_week(week, nov):
@@ -448,10 +514,19 @@ def get_rest_hours_gap(prev_cell, next_cell):
     return round((next_cell["start_min"] + 1440 - prev_cell["end_min"]) / 60.0, 1)
 
 
-def get_rest_hours_across_day_off(prev_cell, next_cell):
+def get_rest_hours_between_days(cell_before, day_offset_before, cell_after, day_offset_after):
+    if not is_work_shift(cell_before) or not is_work_shift(cell_after):
+        return None
+    return round(
+        (day_offset_after * 1440 + cell_after["start_min"] - (day_offset_before * 1440 + cell_before["end_min"])) / 60.0,
+        1,
+    )
+
+
+def get_rest_hours_across_day_off(prev_cell, next_cell, off_days=1):
     if not is_work_shift(prev_cell) or not is_work_shift(next_cell):
         return None
-    return round((next_cell["start_min"] + 2880 - prev_cell["end_min"]) / 60.0, 1)
+    return round((next_cell["start_min"] + (off_days + 1) * 1440 - prev_cell["end_min"]) / 60.0, 1)
 
 
 def is_transition_valid(prev_shift_str, prev_offset, cand_str, cand_day, crossed_off, rules):
@@ -660,61 +735,133 @@ def get_daily_tech_coverage(week, employees, role_configs):
 def validate_schedule(week, employees, role_configs, rules, prev_week=None):
     issues = []
     active_emps = [e for e in employees if e["activo"]]
+
     for emp in active_emps:
         row = week["assignments"].get(emp["id"], [])
         if len(row) < 7:
             continue
-        prev_sun = prev_week["assignments"].get(emp["id"], [None] * 7)[6] if prev_week else None
+        prev_row = prev_week["assignments"].get(emp["id"], []) if prev_week else []
+        has_prev = len(prev_row) == 7
+
+        # 1. Validar descansos entre turnos y a través de uno o más días libres (L)
         for d in range(7):
             cur = row[d]
-            prev = prev_sun if d == 0 else row[d - 1]
-            if cur.get("base") == "L" and d < 6 and is_work_shift(row[d + 1]) and is_work_shift(prev):
-                g = get_rest_hours_across_day_off(prev, row[d + 1])
-                if g is not None and g < rules["min_rest_off"]:
-                    issues.append({
-                        "type": "REST_DAY_OFF",
-                        "emp_id": emp["id"],
-                        "day_idx": d,
-                        "msg": f"{DAYS_ES[d]}: {emp['nombre']} ({emp['codigo']}): {g}h en Día Libre (mín. {rules['min_rest_off']}h).",
-                    })
-            if is_work_shift(cur) and is_work_shift(prev):
-                g = get_rest_hours_gap(prev, cur)
-                if g is not None and g < rules["min_rest_between"]:
-                    issues.append({
-                        "type": "REST_12H",
-                        "emp_id": emp["id"],
-                        "day_idx": d,
-                        "msg": f"{DAYS_ES[d]}: {emp['nombre']} ({emp['codigo']}): {g}h entre {prev['base']} y {cur['base']} (mín. {rules['min_rest_between']}h).",
-                    })
-
-    tech_cfg = role_configs.get("Técnico de Operaciones", {})
-    tech_shifts = get_all_cargo_shifts(tech_cfg)
-    for d in range(7):
-        for s in tech_shifts:
-            target = get_shift_target_for_day(tech_cfg, s, d)
-            if target <= 0:
+            if not is_work_shift(cur):
                 continue
-            no_at = is_tech_no_at(s)
-            covered = 0
-            for e in active_emps:
-                c = week["assignments"].get(e["id"], [{}] * 7)[d]
-                if not covers_shift_window(c, s):
+
+            # Buscar el último turno de trabajo antes de d (en semana actual o previa)
+            prev_work_cell = None
+            prev_offset = None
+            crossed_l = False
+            stopped_by_absence = False
+
+            for k in range(d - 1, -1, -1):
+                c = row[k]
+                if c.get("base") == "L":
+                    crossed_l = True
                     continue
-                if e["cargo"] == "Técnico de Operaciones" or (not no_at and c.get("is_at")):
-                    covered += 1
-            if covered < target:
-                issues.append({
-                    "type": "UNCOVERED_TECH",
-                    "emp_id": None,
-                    "day_idx": d,
-                    "msg": f"{DAYS_ES[d]}: Faltan {target - covered} Técnico(s) en {s}" + (" (solo Técnico directo, sin AT)." if no_at else "."),
-                })
+                if is_work_shift(c):
+                    prev_work_cell = c
+                    prev_offset = k
+                    break
+                stopped_by_absence = True
+                break
+
+            if prev_work_cell is None and not stopped_by_absence and has_prev:
+                for k in range(6, -1, -1):
+                    c = prev_row[k]
+                    if c.get("base") == "L":
+                        crossed_l = True
+                        continue
+                    if is_work_shift(c):
+                        prev_work_cell = c
+                        prev_offset = k - 7
+                        break
+                    break
+
+            if prev_work_cell is not None:
+                gap_h = get_rest_hours_between_days(prev_work_cell, prev_offset, cur, d)
+                if gap_h is not None:
+                    if crossed_l:
+                        if gap_h < rules["min_rest_off"]:
+                            err_day = d - 1 if d > 0 else 0
+                            issues.append({
+                                "type": "REST_DAY_OFF",
+                                "emp_id": emp["id"],
+                                "day_idx": err_day,
+                                "msg": f"{DAYS_ES[err_day]}→{DAYS_ES[d]}: {emp['nombre']} ({emp['codigo']}): {gap_h}h tras L (mín. {rules['min_rest_off']}h).",
+                            })
+                    elif gap_h < rules["min_rest_between"]:
+                        issues.append({
+                            "type": "REST_12H",
+                            "emp_id": emp["id"],
+                            "day_idx": d,
+                            "msg": f"{DAYS_ES[d]}: {emp['nombre']} ({emp['codigo']}): {gap_h}h entre {prev_work_cell['base']} y {cur['base']} (mín. {rules['min_rest_between']}h).",
+                        })
+
+        # 2. Validar racha de días trabajados (min_work_between_off y max_consecutive)
+        if sum(1 for c in row if is_absence_state(c)) < 5:
+            combined = (prev_row + row) if has_prev else row
+            offset_base = 7 if has_prev else 0
+            run = 0
+            alerted_max = False
+            for idx_c, c in enumerate(combined):
+                if is_work_shift(c):
+                    run += 1
+                    if idx_c >= offset_base and run > rules["max_consecutive"] and not alerted_max:
+                        d_curr = idx_c - offset_base
+                        issues.append({
+                            "type": "WORK_STREAK",
+                            "emp_id": emp["id"],
+                            "day_idx": d_curr,
+                            "msg": f"{DAYS_ES[d_curr]}: {emp['nombre']} ({emp['codigo']}) lleva {run} días seguidos sin descanso (máx. {rules['max_consecutive']}).",
+                        })
+                        alerted_max = True
+                elif c.get("base") == "L":
+                    if idx_c >= offset_base and 0 < run < rules["min_work_between_off"]:
+                        # Solo alertar si antes de la racha hubo otro L (para no penalizar retornos de vacaciones)
+                        start_of_run = idx_c - run - 1
+                        if start_of_run >= 0 and combined[start_of_run].get("base") == "L":
+                            d_curr = idx_c - offset_base
+                            issues.append({
+                                "type": "WORK_STREAK",
+                                "emp_id": emp["id"],
+                                "day_idx": d_curr,
+                                "msg": f"{DAYS_ES[d_curr]}: {emp['nombre']} ({emp['codigo']}) solo trabajó {run} días antes de su L (mín. {rules['min_work_between_off']}).",
+                            })
+                    run = 0
+                else:
+                    run = 0
+
+    # 3. Validar vacantes de Técnicos y demás cargos según Meta diaria
+    uncovered = compute_uncovered_tasks(week, employees, role_configs)
+    for u in uncovered:
+        if u["cargo"] == "Técnico de Operaciones":
+            no_at = is_tech_no_at(u["shift_code"])
+            issues.append({
+                "type": "UNCOVERED_TECH",
+                "emp_id": None,
+                "day_idx": u["day_idx"],
+                "msg": f"{u['day_name']}: Faltan {u['missing']} Técnico(s) en {u['shift_code']}" + (" (solo Técnico directo, sin AT)." if no_at else "."),
+            })
+        else:
+            issues.append({
+                "type": "UNCOVERED_ROLE",
+                "emp_id": None,
+                "day_idx": u["day_idx"],
+                "msg": f"{u['day_name']}: {u['cargo']} — falta(n) {u['missing']} en {u['shift_code']} ({u['assigned']}/{u['target']}).",
+            })
+
     return issues
 
 
-def auto_assign_at(week, employees, role_configs, rules, prev_week=None):
+def auto_assign_at(week, employees, role_configs, rules, prev_week=None, equity_stats=None):
     new_week = copy.deepcopy(week)
     active_emps = [e for e in employees if e["activo"]]
+    avoid_cap = bool(rules.get("avoid_at_on_cap", True))
+    use_eq = bool(rules.get("use_equity", True))
+    eq = equity_stats or {}
+
     for e in active_emps:
         if e["cargo"] == "Técnico de Operaciones":
             continue
@@ -749,13 +896,16 @@ def auto_assign_at(week, employees, role_configs, rules, prev_week=None):
                     c = row[d]
                     if c.get("locked") or is_absence_state(c) or c.get("base") == "L" or c.get("is_at"):
                         continue
+                    if avoid_cap and c.get("is_cap"):
+                        continue
                     if c.get("base") == s:
                         at_load = sum(1 for x in row if x.get("is_at"))
-                        same_cands.append((at_load, 0 if e["cargo"] == "Auxiliar de Operaciones" else 1, e))
+                        hist_at = eq.get(e["id"], {}).get("at_shifts", 0) if use_eq else 0
+                        same_cands.append((hist_at + at_load, at_load, 0 if e["cargo"] == "Auxiliar de Operaciones" else 1, e))
 
                 if same_cands:
-                    same_cands.sort(key=lambda t: (t[0], t[1]))
-                    chosen = same_cands[0][2]
+                    same_cands.sort(key=lambda t: (t[0], t[1], t[2]))
+                    chosen = same_cands[0][3]
                     row = new_week["assignments"][chosen["id"]]
                     row[d] = parse_raw_cell(format_cell_raw(s, is_at=True, is_cap=row[d].get("is_cap", False)), locked=False)
                     covered += 1
@@ -770,12 +920,14 @@ def auto_assign_at(week, employees, role_configs, rules, prev_week=None):
                     c = row[d]
                     if c.get("locked") or is_absence_state(c) or c.get("base") == "L" or c.get("is_at") or not is_work_shift(c):
                         continue
+                    if avoid_cap and c.get("is_cap"):
+                        continue
                     own_shift = c["base"]
                     own_target = get_shift_target_for_day(role_configs.get(e["cargo"], {}), own_shift, d)
                     own_count = sum(
                         1 for emp2 in active_emps
                         if emp2["cargo"] == e["cargo"]
-                        and new_week["assignments"].get(emp2["id"], [{}] * 7)[d].get("base") == own_shift
+                        and covers_shift_window(new_week["assignments"].get(emp2["id"], [{}] * 7)[d], own_shift)
                     )
                     if own_count <= own_target:
                         continue
@@ -785,11 +937,12 @@ def auto_assign_at(week, employees, role_configs, rules, prev_week=None):
                     if not preserves_rotation_across_off(row, prev_row, d, d, s, rules):
                         continue
                     at_load = sum(1 for x in row if x.get("is_at"))
-                    flex_cands.append((-(own_count - own_target), at_load, 0 if e["cargo"] == "Auxiliar de Operaciones" else 1, e))
+                    hist_at = eq.get(e["id"], {}).get("at_shifts", 0) if use_eq else 0
+                    flex_cands.append((-(own_count - own_target), hist_at + at_load, at_load, 0 if e["cargo"] == "Auxiliar de Operaciones" else 1, e))
 
                 if flex_cands:
-                    flex_cands.sort(key=lambda t: (t[0], t[1], t[2]))
-                    chosen = flex_cands[0][3]
+                    flex_cands.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+                    chosen = flex_cands[0][4]
                     row = new_week["assignments"][chosen["id"]]
                     row[d] = parse_raw_cell(format_cell_raw(s, is_at=True, is_cap=row[d].get("is_cap", False)), locked=False)
                     covered += 1
@@ -809,11 +962,14 @@ def generate_next_week(
     scheduled_novedades=None,
     is_same_week_baseline=False,
     seed_offset=0,
+    history_weeks=None,
 ):
     next_start = override_start_iso or add_days_iso(base_week["start_date"], 7)
     next_end_dt = dt.date.fromisoformat(next_start) + dt.timedelta(days=6)
     next_start_dt = dt.date.fromisoformat(next_start)
     seed_offset = max(0, int(seed_offset or 0))
+    use_eq = bool(rules.get("use_equity", True))
+    eq_stats = compute_employee_equity(history_weeks, employees) if use_eq else {}
 
     new_week = {
         "id": f"week_{next_start}",
@@ -857,14 +1013,18 @@ def generate_next_week(
                 return p
         return pool[0]
 
-    def count_shift(cargo, day_idx, shift_code):
+    def count_shift(cargo, day_idx, shift_code, use_window=True):
         cnt = 0
         for emp in employees:
             if not emp["activo"] or emp["cargo"] != cargo:
                 continue
             r = new_week["assignments"].get(emp["id"], [])
-            if len(r) == 7 and r[day_idx].get("base") == shift_code:
-                cnt += 1
+            if len(r) == 7:
+                if use_window:
+                    if covers_shift_window(r[day_idx], shift_code):
+                        cnt += 1
+                elif r[day_idx].get("base") == shift_code:
+                    cnt += 1
         return cnt
 
     def count_active_cargo(cargo, day_idx):
@@ -877,7 +1037,7 @@ def generate_next_week(
                 cnt += 1
         return cnt
 
-    def pick_best_shift(cargo, day_indices, prev_row, row, preferred, avoid=None, strict_avoid=False, tie_breaker_offset=0):
+    def pick_best_shift(cargo, day_indices, prev_row, row, preferred, emp_id, avoid=None, strict_avoid=False, tie_breaker_offset=0):
         cfg = role_configs.get(cargo, {})
         pool = get_enabled_pool(cfg)
         if not pool or not day_indices:
@@ -900,13 +1060,15 @@ def generate_next_week(
         rot_s = tie_breaker_offset % len(base_valid) if tie_breaker_offset > 0 else 0
         valid = base_valid if rot_s == 0 else (base_valid[rot_s:] + base_valid[:rot_s])
 
+        emp_nights = eq_stats.get(emp_id, {}).get("night_shifts", 0) if use_eq else 0
+
         best_s = valid[0]
         best_score = -10**9
         for s in valid:
             score = 0
             for d in day_indices:
                 t = get_shift_target_for_day(cfg, s, d)
-                cur = count_shift(cargo, d, s)
+                cur = count_shift(cargo, d, s, use_window=True)
                 if t <= 0:
                     score -= 160
                 elif cur < t:
@@ -921,6 +1083,8 @@ def generate_next_week(
                 score -= 2000 if strict_avoid else 180
             if cargo == "Técnico de Operaciones" and is_tech_no_at(s):
                 score += 25
+            if use_eq and is_night_shift(parse_raw_cell(s)):
+                score -= emp_nights * 8
             if score > best_score:
                 best_score = score
                 best_s = s
@@ -939,6 +1103,11 @@ def generate_next_week(
 
         min_w = rules["min_work_between_off"]
         max_c = rules["max_consecutive"]
+        avg_wknd_off = (
+            sum(eq_stats.get(e["id"], {}).get("weekend_offs", 0) for e in cargo_emps) / len(cargo_emps)
+            if use_eq and cargo_emps
+            else 0
+        )
 
         for emp_idx, emp in enumerate(cargo_emps):
             eid = emp["id"]
@@ -995,6 +1164,7 @@ def generate_next_week(
                             total_cargo_cap = len(cargo_emps)
                             off_day = candidates[0]
                             best_off_score = -10**9
+                            emp_wknd_offs = eq_stats.get(eid, {}).get("weekend_offs", 0) if use_eq else 0
                             for cd in candidates:
                                 sc = 0
                                 day_target_sum = get_total_cargo_target_for_day(cfg, cd)
@@ -1005,6 +1175,8 @@ def generate_next_week(
                                 sc -= sum(1 for o in cargo_emps if new_week["assignments"][o["id"]][cd].get("base") == "L") * 120
                                 if cd == 5 and day_target_sum >= total_cargo_cap:
                                     sc -= 40
+                                if use_eq and cd in (5, 6):
+                                    sc += (avg_wknd_off - emp_wknd_offs) * 55
                                 if is_same_week_baseline and seed_offset > 0 and cd == existing_off:
                                     sc -= 15
                                 if sc > best_off_score:
@@ -1020,14 +1192,14 @@ def generate_next_week(
                 if pre_days:
                     if is_same_week_baseline:
                         pref_start = get_rotated_shift(cargo, last_work, seed_offset) if seed_offset > 0 else (last_work if last_work in pool else pool[0])
-                        pre_shift = pick_best_shift(cargo, pre_days, None, row, pref_start, None, False, seed_offset)
+                        pre_shift = pick_best_shift(cargo, pre_days, None, row, pref_start, eid, None, False, seed_offset)
                     elif prev_sun.get("base") == "L":
                         rot_on_mon = get_rotated_shift(cargo, last_work, 1 + (seed_offset % max(1, len(pool) - 1)))
-                        pre_shift = pick_best_shift(cargo, pre_days, prev_row, row, rot_on_mon, last_work, True, seed_offset)
+                        pre_shift = pick_best_shift(cargo, pre_days, prev_row, row, rot_on_mon, eid, last_work, True, seed_offset)
                     else:
                         sunday_work_shift = prev_sun["base"] if is_work_shift(prev_sun) else last_work
                         sunday_net_need = sum(
-                            (1 if count_shift(cargo, d, sunday_work_shift) < get_shift_target_for_day(cfg, sunday_work_shift, d) else -1)
+                            (1 if count_shift(cargo, d, sunday_work_shift, use_window=True) < get_shift_target_for_day(cfg, sunday_work_shift, d) else -1)
                             for d in pre_days
                         )
                         if (
@@ -1037,7 +1209,7 @@ def generate_next_week(
                         ):
                             pre_shift = sunday_work_shift
                         else:
-                            pre_shift = pick_best_shift(cargo, pre_days, prev_row, row, sunday_work_shift, None, False, seed_offset)
+                            pre_shift = pick_best_shift(cargo, pre_days, prev_row, row, sunday_work_shift, eid, None, False, seed_offset)
 
                     for d in pre_days:
                         row[d] = parse_raw_cell(pre_shift)
@@ -1047,7 +1219,7 @@ def generate_next_week(
                     base_before_l = pre_shift if pre_days else last_work
                     rot_step = 1 + (seed_offset % max(1, len(pool) - 1))
                     rot_candidate = get_rotated_shift(cargo, base_before_l, rot_step)
-                    post_shift = pick_best_shift(cargo, post_days, prev_row, row, rot_candidate, base_before_l, True, seed_offset)
+                    post_shift = pick_best_shift(cargo, post_days, prev_row, row, rot_candidate, eid, base_before_l, True, seed_offset)
                     for d in post_days:
                         row[d] = parse_raw_cell(post_shift)
             else:
@@ -1059,6 +1231,7 @@ def generate_next_week(
                     prev_row,
                     row,
                     rot_candidate,
+                    eid,
                     last_work if rules["rotate_after_off"] else None,
                     bool(rules["rotate_after_off"]),
                     seed_offset,
@@ -1066,15 +1239,16 @@ def generate_next_week(
                 for d in work_days:
                     row[d] = parse_raw_cell(chosen)
 
+        # Segunda pasada: balanceo de cobertura moviendo turnos excedentes a faltantes
         shifts_all = get_all_cargo_shifts(cfg)
         for d in range(7):
-            under = [s for s in shifts_all if get_shift_target_for_day(cfg, s, d) > 0 and count_shift(cargo, d, s) < get_shift_target_for_day(cfg, s, d)]
+            under = [s for s in shifts_all if get_shift_target_for_day(cfg, s, d) > 0 and count_shift(cargo, d, s, use_window=True) < get_shift_target_for_day(cfg, s, d)]
             for u_shift in under:
-                while count_shift(cargo, d, u_shift) < get_shift_target_for_day(cfg, u_shift, d):
+                while count_shift(cargo, d, u_shift, use_window=True) < get_shift_target_for_day(cfg, u_shift, d):
                     moved = False
                     over = sorted(
-                        [s for s in shifts_all if s != u_shift and count_shift(cargo, d, s) > get_shift_target_for_day(cfg, s, d)],
-                        key=lambda s: -(count_shift(cargo, d, s) - get_shift_target_for_day(cfg, s, d)),
+                        [s for s in shifts_all if s != u_shift and count_shift(cargo, d, s, use_window=True) > get_shift_target_for_day(cfg, s, d)],
+                        key=lambda s: -(count_shift(cargo, d, s, use_window=True) - get_shift_target_for_day(cfg, s, d)),
                     )
                     for o_shift in over:
                         for emp in cargo_emps:
@@ -1086,8 +1260,8 @@ def generate_next_week(
                                 end_d + 1 < 7
                                 and not r[end_d + 1].get("locked")
                                 and r[end_d + 1].get("base") == o_shift
-                                and count_shift(cargo, end_d + 1, u_shift) < get_shift_target_for_day(cfg, u_shift, end_d + 1)
-                                and count_shift(cargo, end_d + 1, o_shift) > get_shift_target_for_day(cfg, o_shift, end_d + 1)
+                                and count_shift(cargo, end_d + 1, u_shift, use_window=True) < get_shift_target_for_day(cfg, u_shift, end_d + 1)
+                                and count_shift(cargo, end_d + 1, o_shift, use_window=True) > get_shift_target_for_day(cfg, o_shift, end_d + 1)
                             ):
                                 end_d += 1
                             emp_prev_row = None if is_same_week_baseline else base_week["assignments"].get(emp["id"], [parse_raw_cell("") for _ in range(7)])
@@ -1121,9 +1295,64 @@ def generate_next_week(
                     if not moved:
                         break
 
+        # Tercera pasada: si un día quedó con déficit de personal activo y otro día tiene holgura, reubicar L no bloqueado
+        for d_def in range(7):
+            while count_active_cargo(cargo, d_def) < get_total_cargo_target_for_day(cfg, d_def):
+                rebalanced = False
+                surplus_days = sorted(
+                    [d_sur for d_sur in range(7) if d_sur != d_def and count_active_cargo(cargo, d_sur) > get_total_cargo_target_for_day(cfg, d_sur)],
+                    key=lambda dd: -(count_active_cargo(cargo, dd) - get_total_cargo_target_for_day(cfg, dd)),
+                )
+                if not surplus_days:
+                    break
+                for emp in cargo_emps:
+                    r = new_week["assignments"][emp["id"]]
+                    if r[d_def].get("base") != "L" or r[d_def].get("locked"):
+                        continue
+                    emp_prev_row = None if is_same_week_baseline else base_week["assignments"].get(emp["id"], [parse_raw_cell("") for _ in range(7)])
+                    streak_prev = 0
+                    if emp_prev_row:
+                        for c_p in reversed(emp_prev_row):
+                            if is_work_shift(c_p):
+                                streak_prev += 1
+                            else:
+                                break
+                    for d_sur in surplus_days:
+                        if r[d_sur].get("locked") or not is_work_shift(r[d_sur]):
+                            continue
+                        if emp_prev_row is not None and not (min_w <= (streak_prev + d_sur) <= max_c):
+                            continue
+                        missing_shifts = [
+                            s for s in shifts_all
+                            if count_shift(cargo, d_def, s, use_window=True) < get_shift_target_for_day(cfg, s, d_def)
+                        ]
+                        cand_shifts = missing_shifts if missing_shifts else pool
+                        for cs in cand_shifts:
+                            sim_r = copy.deepcopy(r)
+                            sim_r[d_sur] = parse_raw_cell("L")
+                            sim_r[d_def] = parse_raw_cell(cs)
+                            if check_range_fit(sim_r, emp_prev_row, d_def, d_def, cs, rules):
+                                r[d_sur] = parse_raw_cell("L")
+                                r[d_def] = parse_raw_cell(cs)
+                                rebalanced = True
+                                break
+                        if rebalanced:
+                            break
+                    if rebalanced:
+                        break
+                if not rebalanced:
+                    break
+
     at_assigned = 0
     if rules.get("auto_assign_at", True):
-        new_week, at_assigned = auto_assign_at(new_week, employees, role_configs, rules, None if is_same_week_baseline else base_week)
+        new_week, at_assigned = auto_assign_at(
+            new_week,
+            employees,
+            role_configs,
+            rules,
+            None if is_same_week_baseline else base_week,
+            equity_stats=eq_stats,
+        )
     return new_week, at_assigned
 
 
@@ -1131,6 +1360,7 @@ def trigger_rerotate_active_week(employees, role_configs, rules):
     weeks = st.session_state["weeks"]
     if not weeks:
         return None, 0
+    push_undo("Re-rotar semana activa")
     active_idx = min(st.session_state["active_week_idx"], len(weeks) - 1)
     cur_w = weeks[active_idx]
     prev_w = weeks[active_idx - 1] if active_idx > 0 else None
@@ -1138,6 +1368,7 @@ def trigger_rerotate_active_week(employees, role_configs, rules):
     ref_w = prev_w if prev_w is not None else cur_w
     next_offset = int(st.session_state.get("rerotate_offset", 0)) + 1
     st.session_state["rerotate_offset"] = next_offset
+    history_before = weeks[:active_idx]
 
     reg, at_c = generate_next_week(
         ref_w,
@@ -1149,6 +1380,7 @@ def trigger_rerotate_active_week(employees, role_configs, rules):
         scheduled_novedades=st.session_state["scheduled_novedades"],
         is_same_week_baseline=is_first_week,
         seed_offset=next_offset,
+        history_weeks=history_before,
     )
     st.session_state["weeks"][active_idx] = reg
     return reg, at_c
@@ -1180,8 +1412,14 @@ def analyze_rotation(curr_week, prev_week, employees, role_configs, rules):
         rest_hours = None
         if curr_off is not None:
             global_off = (len(prev_cells) + curr_off) if prev_cells else curr_off
-            if 0 < global_off < len(combined) - 1:
-                rest_hours = get_rest_hours_across_day_off(combined[global_off - 1], combined[global_off + 1])
+            b_idx = global_off - 1
+            while b_idx >= 0 and combined[b_idx].get("base") == "L":
+                b_idx -= 1
+            a_idx = global_off + 1
+            while a_idx < len(combined) and combined[a_idx].get("base") == "L":
+                a_idx += 1
+            if b_idx >= 0 and a_idx < len(combined) and is_work_shift(combined[b_idx]) and is_work_shift(combined[a_idx]):
+                rest_hours = get_rest_hours_between_days(combined[b_idx], b_idx, combined[a_idx], a_idx)
 
         max_seq, run = 0, 0
         for c in combined:
@@ -1275,7 +1513,7 @@ def get_prev_ref_summary(emp_id, curr_week, prev_week, active_row, rules):
     return (sem_ant, f"{badge} · {rot_txt}")
 
 
-def export_week_to_excel_bytes(week, employees):
+def export_week_to_excel_bytes(week, employees, role_configs=None, rules=None, prev_week=None):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Horario Semanal"
@@ -1302,11 +1540,12 @@ def export_week_to_excel_bytes(week, employees):
         key=lambda e: (CARGOS_ORDEN.index(e["cargo"]) if e["cargo"] in CARGOS_ORDEN else 99, e["nombre"]),
     )
 
-    for r_idx, emp in enumerate(sorted_emps, start=2):
+    row_cursor = 2
+    for emp in sorted_emps:
         row_cells = week["assignments"].get(emp["id"], [parse_raw_cell("") for _ in range(7)])
         vals = [emp["codigo"], emp["nombre"], emp["cargo"]] + [c.get("raw", "") for c in row_cells]
         for c_idx, val in enumerate(vals, start=1):
-            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell = ws.cell(row=row_cursor, column=c_idx, value=val)
             cell.border = border
             if c_idx <= 3:
                 cell.alignment = Alignment(horizontal="center" if c_idx == 1 else "left", vertical="center")
@@ -1317,16 +1556,178 @@ def export_week_to_excel_bytes(week, employees):
                 cell.fill = PatternFill("solid", fgColor=bg.lstrip("#"))
                 cell.font = Font(size=10, bold=True, color=fg.lstrip("#"))
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[r_idx].height = 22
+        ws.row_dimensions[row_cursor].height = 22
+        row_cursor += 1
 
-    widths = [10, 24, 26] + [18] * 7
+    # Resumen de cobertura al pie de la hoja
+    if role_configs:
+        row_cursor += 1
+        title_cell = ws.cell(row=row_cursor, column=1, value="RESUMEN DE COBERTURA (ASIGNADOS / META)")
+        title_cell.font = Font(bold=True, size=10, color="0F172A")
+        row_cursor += 1
+        sub_headers = ["CARGO", "TURNO", "META L-V / S / D"] + SHORT_DAYS_ES
+        for col_idx, sh_txt in enumerate(sub_headers, start=1):
+            c = ws.cell(row=row_cursor, column=col_idx, value=sh_txt)
+            c.font = Font(bold=True, size=9, color="0F172A")
+            c.fill = PatternFill("solid", fgColor="E2E8F0")
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = border
+        row_cursor += 1
+
+        active_emps = [e for e in employees if e["activo"]]
+        for cargo in CARGOS_ORDEN:
+            cfg = role_configs.get(cargo)
+            if not cfg:
+                continue
+            cargo_emps = [e for e in active_emps if e["cargo"] == cargo]
+            for s in get_all_cargo_shifts(cfg):
+                t_lv = get_shift_target_for_day(cfg, s, 0)
+                t_sa = get_shift_target_for_day(cfg, s, 5)
+                t_do = get_shift_target_for_day(cfg, s, 6)
+                if t_lv == 0 and t_sa == 0 and t_do == 0:
+                    continue
+                ws.cell(row=row_cursor, column=1, value=cargo).border = border
+                ws.cell(row=row_cursor, column=2, value=s).border = border
+                c_meta = ws.cell(row=row_cursor, column=3, value=f"{t_lv} / {t_sa} / {t_do}")
+                c_meta.alignment = Alignment(horizontal="center", vertical="center")
+                c_meta.border = border
+                for d in range(7):
+                    t = get_shift_target_for_day(cfg, s, d)
+                    if cargo == "Técnico de Operaciones":
+                        if is_tech_no_at(s):
+                            assigned = sum(1 for e in cargo_emps if covers_shift_window((week["assignments"].get(e["id"], [{}] * 7))[d], s))
+                        else:
+                            assigned = sum(
+                                1 for e in active_emps
+                                if covers_shift_window((week["assignments"].get(e["id"], [{}] * 7))[d], s)
+                                and (e["cargo"] == "Técnico de Operaciones" or (week["assignments"].get(e["id"], [{}] * 7))[d].get("is_at"))
+                            )
+                    else:
+                        assigned = sum(1 for e in cargo_emps if covers_shift_window((week["assignments"].get(e["id"], [{}] * 7))[d], s))
+                    dc = ws.cell(row=row_cursor, column=4 + d, value=f"{assigned}/{t}")
+                    dc.alignment = Alignment(horizontal="center", vertical="center")
+                    dc.border = border
+                    if assigned < t:
+                        dc.fill = PatternFill("solid", fgColor="FEE2E2")
+                        dc.font = Font(bold=True, size=9, color="991B1B")
+                    else:
+                        dc.fill = PatternFill("solid", fgColor="DCFCE7")
+                        dc.font = Font(bold=True, size=9, color="166534")
+                row_cursor += 1
+
+    widths = [12, 24, 26] + [18] * 7
     for idx, w in enumerate(widths, start=1):
-        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = w
+        ws.column_dimensions[get_column_letter(idx)].width = w
+
+    # Hoja 2: Cobertura Técnico / AT y Alertas
+    if role_configs:
+        ws2 = wb.create_sheet("Cobertura AT y Alertas")
+        tech_cov = get_daily_tech_coverage(week, employees, role_configs)
+        tech_cfg = role_configs.get("Técnico de Operaciones", {})
+        tech_shifts = get_all_cargo_shifts(tech_cfg)
+        ws2.append(["COBERTURA TÉCNICO DE OPERACIONES Y APOYO AT"])
+        ws2.cell(row=1, column=1).font = Font(bold=True, size=11, color="0F172A")
+        h2 = ["Turno", "Regla AT"] + [f"{SHORT_DAYS_ES[i]} {(start_dt + dt.timedelta(days=i)).day}-{(start_dt + dt.timedelta(days=i)).month:02d}" for i in range(7)]
+        ws2.append(h2)
+        for ci in range(1, len(h2) + 1):
+            c = ws2.cell(row=2, column=ci)
+            c.font = Font(bold=True, size=10, color="0F172A")
+            c.fill = PatternFill("solid", fgColor="E2E8F0")
+            c.border = border
+            c.alignment = Alignment(horizontal="center", vertical="center")
+
+        r2 = 3
+        for s in tech_shifts:
+            no_at = is_tech_no_at(s)
+            ws2.cell(row=r2, column=1, value=s).border = border
+            ws2.cell(row=r2, column=2, value="Solo Técnico directo" if no_at else "Acepta apoyo AT").border = border
+            for d in range(7):
+                t = get_shift_target_for_day(tech_cfg, s, d)
+                match_cov = next((x for x in tech_cov if x["day_idx"] == d and x["shift_code"] == s), None)
+                d_codes = [m["codigo"] for m in (match_cov["direct_members"] if match_cov else [])]
+                a_codes = [f"{m['codigo']}AT" for m in (match_cov["at_members"] if match_cov else [])]
+                codes_str = ", ".join(d_codes + a_codes) if (d_codes or a_codes) else "—"
+                tot_a = match_cov["total_assigned"] if match_cov else 0
+                c = ws2.cell(row=r2, column=3 + d, value=f"{tot_a}/{t} [{codes_str}]")
+                c.border = border
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                if tot_a < t:
+                    c.fill = PatternFill("solid", fgColor="FEE2E2")
+                    c.font = Font(bold=True, size=9, color="991B1B")
+                else:
+                    c.fill = PatternFill("solid", fgColor="DCFCE7")
+                    c.font = Font(size=9, color="166534")
+            r2 += 1
+
+        if rules:
+            r2 += 1
+            ws2.cell(row=r2, column=1, value="ALERTAS ACTIVAS DE VALIDACIÓN").font = Font(bold=True, size=11, color="0F172A")
+            r2 += 1
+            issues_xl = validate_schedule(week, employees, role_configs, rules, prev_week)
+            if not issues_xl:
+                ws2.cell(row=r2, column=1, value="Sin alertas: descansos, rachas y cobertura al 100%.")
+            else:
+                for iss in issues_xl:
+                    ws2.cell(row=r2, column=1, value=iss["type"]).font = Font(bold=True, size=9, color="991B1B")
+                    ws2.cell(row=r2, column=2, value=iss["msg"])
+                    r2 += 1
+
+        for idx, w in enumerate([16, 22] + [24] * 7, start=1):
+            ws2.column_dimensions[get_column_letter(idx)].width = w
 
     bio = io.BytesIO()
     wb.save(bio)
     bio.seek(0)
     return bio.getvalue()
+
+
+def export_empty_template_bytes():
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Plantilla"
+    headers = ["CODIGO", "NOMBRE", "CARGO"] + DAYS_ES
+    ws.append(headers)
+    ws.append(["12896", "Alexis Mojica", "Analista de Operaciones", "03:00-11:00", "03:00-11:00 AT", "03:00-11:00", "03:00-11:00", "03:00-11:00", "03:00-11:00", "L"])
+    for idx, w in enumerate([12, 24, 26] + [18] * 7, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    return bio.getvalue()
+
+
+def export_workspace_json_bytes():
+    payload = {
+        "version": 2,
+        "exported_at": dt.datetime.now().isoformat(),
+        "employees": st.session_state["employees"],
+        "weeks": st.session_state["weeks"],
+        "active_week_idx": st.session_state["active_week_idx"],
+        "role_configs": st.session_state["role_configs"],
+        "rules": st.session_state["rules"],
+        "scheduled_novedades": st.session_state["scheduled_novedades"],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def import_workspace_json_bytes(raw_bytes):
+    data = json.loads(raw_bytes.decode("utf-8"))
+    if "employees" not in data or "weeks" not in data:
+        raise ValueError("El JSON no corresponde a un respaldo válido del planificador.")
+    push_undo("Restaurar respaldo JSON")
+    st.session_state["employees"] = data["employees"]
+    st.session_state["weeks"] = data["weeks"]
+    st.session_state["active_week_idx"] = min(int(data.get("active_week_idx", 0)), max(0, len(data["weeks"]) - 1))
+    if "role_configs" in data:
+        st.session_state["role_configs"] = data["role_configs"]
+    if "rules" in data:
+        merged_rules = copy.deepcopy(DEFAULT_RULES)
+        merged_rules.update(data["rules"])
+        st.session_state["rules"] = merged_rules
+    st.session_state["scheduled_novedades"] = data.get("scheduled_novedades", [])
+    st.session_state["preview_draft_week"] = None
+    st.session_state["preview_draft_sig"] = None
+    st.session_state["preview_dirty"] = False
 
 
 def parse_dataframe_to_roster(df, start_iso):
@@ -1392,6 +1793,49 @@ def parse_pasted_text_to_roster(text, start_iso):
     return parse_dataframe_to_roster(df, start_iso)
 
 
+def commit_imported_roster(new_emps, new_week, merge_history=True):
+    push_undo("Importar programación")
+    if not merge_history or not st.session_state["weeks"]:
+        st.session_state["employees"] = new_emps
+        st.session_state["weeks"] = [new_week]
+        st.session_state["active_week_idx"] = 0
+    else:
+        existing_map = {e["id"]: e for e in st.session_state["employees"]}
+        for ne in new_emps:
+            eid = ne["id"]
+            if eid in existing_map:
+                existing_map[eid]["nombre"] = ne["nombre"]
+                existing_map[eid]["cargo"] = ne["cargo"]
+                # Preservar puede_at y activo existentes; solo activar AT si vino explícito en la importación
+                if any(c.get("is_at") for c in new_week["assignments"].get(eid, [])):
+                    existing_map[eid]["puede_at"] = True
+            else:
+                st.session_state["employees"].append(ne)
+                for w in st.session_state["weeks"]:
+                    w["assignments"].setdefault(eid, [parse_raw_cell("") for _ in range(7)])
+
+        # Asegurar fila vacía en new_week para colaboradores existentes no presentes en el archivo
+        for e in st.session_state["employees"]:
+            new_week["assignments"].setdefault(e["id"], [parse_raw_cell("") for _ in range(7)])
+
+        existing_w_idx = next((i for i, w in enumerate(st.session_state["weeks"]) if w["start_date"] == new_week["start_date"]), None)
+        if existing_w_idx is not None:
+            st.session_state["weeks"][existing_w_idx] = new_week
+            st.session_state["active_week_idx"] = existing_w_idx
+        else:
+            st.session_state["weeks"].append(new_week)
+            st.session_state["weeks"].sort(key=lambda w: w["start_date"])
+            st.session_state["active_week_idx"] = next(
+                i for i, w in enumerate(st.session_state["weeks"]) if w["start_date"] == new_week["start_date"]
+            )
+
+    st.session_state["rerotate_offset"] = 0
+    st.session_state["preview_seed_offset"] = 0
+    st.session_state["preview_draft_week"] = None
+    st.session_state["preview_draft_sig"] = None
+    st.session_state["preview_dirty"] = False
+
+
 def render_novedad_form(key_prefix, employees, default_start_str, allow_rerotate=True, active_week_exists=True):
     emps_sorted = sorted(
         [e for e in employees if e["activo"]],
@@ -1450,6 +1894,7 @@ def render_novedad_form(key_prefix, employees, default_start_str, allow_rerotate
     )
 
     if st.button("Guardar Novedad", type="primary", key=f"{key_prefix}_submit"):
+        push_undo(f"Novedad {sel_tipo}")
         emp_idx = emp_labels.index(sel_emp_lbl)
         emp = emps_sorted[emp_idx]
         s_iso = min(d_start, d_end).strftime("%Y-%m-%d")
@@ -1492,13 +1937,13 @@ def render_no_active_week_reminder(section_title):
         "border-radius:6px;padding:3px 9px;font-size:11px;font-weight:700;text-transform:uppercase;"
         "letter-spacing:0.04em;margin-bottom:10px;'>Paso inicial requerido</div>"
         "<h3 style='margin:0 0 8px 0;color:#0F172A;font-size:20px;'>No hay ninguna semana activa cargada todavía</h3>"
-        f"<p style='margin:0 0 14px 0;color:#475569;font-size:14px;line-height:1.5;'>Para usar <strong>{section_title}</strong>, primero debes cargar tu programación base y establecerla como <strong>Semana Activa</strong>.</p>"
+        f"<p style='margin:0 0 14px 0;color:#475569;font-size:14px;line-height:1.5;'>Para usar <strong>{esc(section_title)}</strong>, primero debes cargar tu programación base y establecerla como <strong>Semana Activa</strong>.</p>"
         "<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:14px 18px;color:#334155;font-size:13px;line-height:1.65;'>"
         "<div style='font-weight:700;color:#0F172A;margin-bottom:6px;'>¿Dónde y cómo cargar tu programación?</div>"
         "<ol style='margin:0;padding-left:18px;'>"
         "<li>Ve a la pestaña superior <strong>Importar / Exportar Excel</strong>.</li>"
         "<li>Selecciona el <strong>Lunes de inicio</strong> correspondiente a tu semana.</li>"
-        "<li>Elige <strong>Subir archivo Excel (.xlsx)</strong> o <strong>Pegar tabla desde Excel (Ctrl + C / Ctrl + V)</strong> con las columnas <code>CODIGO, NOMBRE, CARGO, LUNES ... DOMINGO</code>.</li>"
+        "<li>Elige <strong>Subir archivo Excel (.xlsx)</strong>, <strong>Pegar tabla desde Excel</strong> o <strong>Restaurar respaldo (.json)</strong>.</li>"
         "<li>Al confirmar la carga, esa semana quedará colocada automáticamente como tu <strong>Semana Activa</strong>.</li>"
         "</ol>"
         "</div>"
@@ -1528,27 +1973,37 @@ def render_inline_week_cell_editor(key_prefix, target_week, employees, role_conf
 
     role_pool = role_configs.get(emp_obj["cargo"], {}).get("rotation_pool", [])
     preset_opts = ["(Escribir manual)"] + role_pool + ["L", "VACACIONES", "SUSPEND", "INCAPACIDAD", "PERMISO"]
-    ed4, ed5, ed6, ed7 = st.columns([1.8, 1.8, 1.0, 1.0])
+    ed4, ed5, ed6, ed7, ed8 = st.columns([1.8, 1.8, 0.7, 0.7, 1.0])
     sel_preset = ed4.selectbox("Turno o novedad rápida", preset_opts, key=f"{key_prefix}_preset")
     default_val = cur_cell.get("raw", "") if sel_preset == "(Escribir manual)" else sel_preset
     manual_val = ed5.text_input("Valor de celda", value=default_val, key=f"{key_prefix}_val_{emp_obj['id']}_{d_idx_1}_{sel_preset}")
     chk_at = ed6.checkbox("AT", value=cur_cell.get("is_at", False), key=f"{key_prefix}_at")
-    chk_lock = ed7.checkbox("Fijar al rotar", value=cur_cell.get("locked", False), key=f"{key_prefix}_lock")
+    chk_cap = ed7.checkbox("CAP", value=cur_cell.get("is_cap", False), key=f"{key_prefix}_cap")
+    chk_lock = ed8.checkbox("Fijar al rotar", value=cur_cell.get("locked", False), key=f"{key_prefix}_lock")
     save_future_ed = st.checkbox("Guardar también en Novedades programadas si es novedad", value=True, key=f"{key_prefix}_save_nov")
 
     if st.button("Guardar cambio en rango seleccionado", type="primary", key=f"{key_prefix}_save_btn"):
+        if not is_preview_draft:
+            push_undo(f"Editar {emp_obj['nombre']}")
         base_clean = manual_val.strip()
         if base_clean.upper() in SPECIAL_STATES:
             final_raw = base_clean.upper()
             final_lock = True
         else:
             parsed_m = parse_raw_cell(base_clean)
-            final_raw = format_cell_raw(parsed_m["base"], is_at=chk_at, is_cap=parsed_m["is_cap"])
+            final_raw = format_cell_raw(
+                parsed_m["base"],
+                is_at=chk_at,
+                is_cap=(chk_cap or parsed_m["is_cap"]),
+            )
             final_lock = chk_lock
 
         row = target_week["assignments"].setdefault(emp_obj["id"], [parse_raw_cell("") for _ in range(7)])
         for dd in range(d_idx_1, d_idx_2 + 1):
             row[dd] = parse_raw_cell(final_raw, locked=final_lock)
+
+        if is_preview_draft:
+            st.session_state["preview_dirty"] = True
 
         if save_future_ed and base_clean.upper() in SPECIAL_STATES:
             st.session_state["scheduled_novedades"].append({
@@ -1569,7 +2024,7 @@ init_state()
 sync_widget_state_to_configs()
 
 st.title("Planificador de Turnos Operativos")
-st.caption("Rotación semanal tras descansos · Descansos 12h / 24h · Meta diaria (Lun–Vie, Sáb, Dom) · Códigos de cobertura Técnico AT · Gestión de turnos y personal")
+st.caption("Rotación semanal tras descansos · Descansos 12h / 24h · Equidad multi-semana · Cobertura Técnico AT / CAP · Respaldo JSON y Excel")
 
 weeks = st.session_state["weeks"]
 employees = st.session_state["employees"]
@@ -1588,7 +2043,7 @@ else:
     active_week = None
     prev_week = None
 
-top1, top2, top3, top4 = st.columns([3.2, 1.0, 1.8, 1.8])
+top1, top2, top3, top4, top5 = st.columns([2.8, 1.0, 1.0, 1.8, 1.6])
 with top1:
     if has_weeks:
         week_labels = [f"{i + 1}. {w['label']}" for i, w in enumerate(weeks)]
@@ -1603,37 +2058,53 @@ with top1:
 with top2:
     st.write("")
     st.write("")
-    if st.button("Eliminar", disabled=not has_weeks, use_container_width=True):
-        st.session_state["weeks"].pop(active_idx)
-        st.session_state["active_week_idx"] = max(0, active_idx - 1)
-        st.session_state["preview_draft_week"] = None
-        st.session_state["preview_draft_sig"] = None
+    undo_stack = st.session_state["undo_stack"]
+    undo_help = f"Deshacer: {undo_stack[-1]['label']}" if undo_stack else "Sin acciones para deshacer"
+    if st.button("↩ Deshacer", disabled=not undo_stack, help=undo_help, use_container_width=True):
+        undone = pop_undo()
+        if undone:
+            st.toast(f"Deshecho: {undone}")
         st.rerun()
 
 with top3:
     st.write("")
     st.write("")
+    if st.button("Eliminar", disabled=not has_weeks, use_container_width=True):
+        push_undo("Eliminar semana")
+        st.session_state["weeks"].pop(active_idx)
+        st.session_state["active_week_idx"] = max(0, active_idx - 1)
+        st.session_state["preview_draft_week"] = None
+        st.session_state["preview_draft_sig"] = None
+        st.session_state["preview_dirty"] = False
+        st.rerun()
+
+with top4:
+    st.write("")
+    st.write("")
     if st.button("Generar Siguiente Semana", type="primary", disabled=not has_weeks, use_container_width=True):
+        push_undo("Generar siguiente semana")
         nw, at_c = generate_next_week(
             weeks[-1],
             employees,
             role_configs,
             rules,
             scheduled_novedades=st.session_state["scheduled_novedades"],
+            history_weeks=weeks,
         )
         st.session_state["weeks"].append(nw)
         st.session_state["active_week_idx"] = len(st.session_state["weeks"]) - 1
         st.session_state["preview_draft_week"] = None
         st.session_state["preview_draft_sig"] = None
         st.session_state["preview_seed_offset"] = 0
+        st.session_state["preview_dirty"] = False
         st.success(f"Semana '{nw['label']}' generada ({at_c} turno(s) AT asignados).")
         st.rerun()
 
-with top4:
+with top5:
     st.write("")
     st.write("")
     if has_weeks:
-        excel_bytes = export_week_to_excel_bytes(active_week, employees)
+        excel_bytes = export_week_to_excel_bytes(active_week, employees, role_configs, rules, prev_week)
         st.download_button(
             "Descargar Excel (.xlsx)",
             data=excel_bytes,
@@ -1653,7 +2124,7 @@ if has_weeks:
         and any(is_absence_state(c) for c in active_week["assignments"].get(e["id"], []))
     )
     at_cnt = sum(sum(1 for c in active_week["assignments"].get(e["id"], []) if c.get("is_at")) for e in employees if e["activo"])
-    rest_alerts_cnt = sum(1 for i in issues if i["type"] != "UNCOVERED_TECH")
+    rest_alerts_cnt = sum(1 for i in issues if i["type"] in ("REST_DAY_OFF", "REST_12H", "WORK_STREAK"))
     tech_gaps_cnt = sum(1 for i in issues if i["type"] == "UNCOVERED_TECH")
     uncovered_total = sum(u["missing"] for u in uncovered)
 
@@ -1661,13 +2132,13 @@ if has_weeks:
     m1.metric("Activos", active_emps_cnt)
     m2.metric("Novedades", novedades_cnt)
     m3.metric("Turnos AT", at_cnt)
-    m4.metric("Descansos 12h/24h", "OK" if rest_alerts_cnt == 0 else f"{rest_alerts_cnt} alertas")
+    m4.metric("Descansos / Rachas", "OK" if rest_alerts_cnt == 0 else f"{rest_alerts_cnt} alerta(s)")
     m5.metric("Técnicos", "100% cubierto" if tech_gaps_cnt == 0 else f"{tech_gaps_cnt} faltante(s)")
     m6.metric("Tareas sin cubrir", uncovered_total)
 else:
     issues = []
     uncovered = []
-    st.info("Sin semana activa: abre la pestaña **Importar / Exportar Excel** para subir tu programación o pegarla desde Excel.")
+    st.info("Sin semana activa: abre la pestaña **Importar / Exportar Excel** para subir tu programación, pegarla desde Excel o cargar un respaldo `.json`.")
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "Horario Semanal",
@@ -1681,13 +2152,16 @@ with tab1:
     if not has_weeks:
         render_no_active_week_reminder("Horario Semanal")
     else:
-        f1, f2, f3, f4, f5 = st.columns([2, 1.5, 1.2, 1.4, 1.4])
+        f1, f2, f3, f4, f5, f6 = st.columns([1.8, 1.4, 1.0, 1.0, 1.2, 1.4])
         search_q = f1.text_input("Buscar código o nombre", placeholder="Ej. 671 o Guardao")
         cargo_sel = f2.selectbox("Filtrar por cargo", ["TODOS"] + CARGOS_ORDEN, key="t1_cargo")
         only_alerts = f3.checkbox(f"Solo alertas ({len(issues)})", key="t1_alerts")
-        show_prev_ref = f4.checkbox("Ver ref. semana anterior", value=True, key="t1_prev")
-        if f5.button("Auto-cubrir Técnicos (AT)", use_container_width=True):
-            nw, cnt = auto_assign_at(active_week, employees, role_configs, rules, prev_week)
+        only_cap = f4.checkbox("Solo CAP", key="t1_cap")
+        show_prev_ref = f5.checkbox("Ver ref. sem. ant.", value=True, key="t1_prev")
+        if f6.button("Auto-cubrir Técnicos (AT)", use_container_width=True):
+            push_undo("Auto-cubrir Técnicos AT")
+            eq_hist = compute_employee_equity(weeks[:active_idx], employees)
+            nw, cnt = auto_assign_at(active_week, employees, role_configs, rules, prev_week, equity_stats=eq_hist)
             st.session_state["weeks"][active_idx] = nw
             st.success(f"Se asignaron {cnt} turno(s) AT automáticamente.")
             st.rerun()
@@ -1705,7 +2179,7 @@ with tab1:
         legend_pills = "".join(
             f"<span style='display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#475569;margin-right:12px;'>"
             f"<span style='display:inline-block;width:13px;height:13px;border-radius:3px;background:{bg};border:1px solid {brd};'></span>"
-            f"{lbl}</span>"
+            f"{esc(lbl)}</span>"
             for bg, _fg, brd, lbl in legend_items
         )
         st.markdown(f"<div style='margin:4px 0 8px 0;display:flex;flex-wrap:wrap;align-items:center;'>{legend_pills}</div>", unsafe_allow_html=True)
@@ -1718,9 +2192,18 @@ with tab1:
                 1 for e in employees
                 if e["activo"] and (active_week["assignments"].get(e["id"], [{}] * 7))[i].get("is_at")
             )
-            at_sub = f"<div style='font-size:10px;color:#9E3889;font-weight:700;'>{at_day_cnt} AT</div>" if at_day_cnt > 0 else ""
+            cap_day_cnt = sum(
+                1 for e in employees
+                if e["activo"] and (active_week["assignments"].get(e["id"], [{}] * 7))[i].get("is_cap")
+            )
+            sub_parts = []
+            if at_day_cnt > 0:
+                sub_parts.append(f"<span style='color:#9E3889;'>{at_day_cnt} AT</span>")
+            if cap_day_cnt > 0:
+                sub_parts.append(f"<span style='color:#0369A1;'>{cap_day_cnt} CAP</span>")
+            sub_html = f"<div style='font-size:10px;font-weight:700;'>{' · '.join(sub_parts)}</div>" if sub_parts else ""
             day_headers.append(
-                f"<div>{SHORT_DAYS_ES[i]} {d_obj.day}-{MONTHS_ES[d_obj.month - 1]}</div>{at_sub}"
+                f"<div>{SHORT_DAYS_ES[i]} {d_obj.day}-{MONTHS_ES[d_obj.month - 1]}</div>{sub_html}"
             )
 
         issue_emp_ids = {i["emp_id"] for i in issues if i["emp_id"]}
@@ -1735,6 +2218,11 @@ with tab1:
             filtered_emps = [e for e in filtered_emps if q in e["nombre"].lower() or q in e["codigo"].lower()]
         if only_alerts:
             filtered_emps = [e for e in filtered_emps if e["id"] in issue_emp_ids]
+        if only_cap:
+            filtered_emps = [
+                e for e in filtered_emps
+                if any(c.get("is_cap") for c in active_week["assignments"].get(e["id"], []))
+            ]
 
         th_style = "padding:10px 10px;border:1px solid #CBD5E1;background:#F1F5F9;color:#0F172A;font-size:12px;text-align:left;white-space:nowrap;"
         th_day_style = "padding:10px 12px;border:1px solid #CBD5E1;background:#F1F5F9;color:#0F172A;font-size:12px;text-align:center;min-width:146px;white-space:nowrap;"
@@ -1749,27 +2237,28 @@ with tab1:
             r = active_week["assignments"].get(e["id"], [parse_raw_cell("") for _ in range(7)])
             at_badge = " <span style='color:#9E3889;font-size:10px;font-weight:700;'>· AT</span>" if e["puede_at"] else ""
             tr_cells = (
-                f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-family:monospace;white-space:nowrap;font-weight:600;'>{e['codigo']}</td>"
-                f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-weight:600;white-space:nowrap;'>{e['nombre']}{at_badge}</td>"
-                f"<td style='padding:8px 10px;border:1px solid #CBD5E1;white-space:nowrap;color:#475569;'>{e['cargo']}</td>"
+                f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-family:monospace;white-space:nowrap;font-weight:600;'>{esc(e['codigo'])}</td>"
+                f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-weight:600;white-space:nowrap;'>{esc(e['nombre'])}{at_badge}</td>"
+                f"<td style='padding:8px 10px;border:1px solid #CBD5E1;white-space:nowrap;color:#475569;'>{esc(e['cargo'])}</td>"
             )
             if show_prev_ref:
                 sem_ant, rot_txt = get_prev_ref_summary(e["id"], active_week, prev_week, r, rules)
                 tr_cells += (
-                    f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-size:11px;color:#475569;white-space:nowrap;'>{sem_ant}</td>"
-                    f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-size:11px;color:#0F172A;white-space:nowrap;'>{rot_txt}</td>"
+                    f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-size:11px;color:#475569;white-space:nowrap;'>{esc(sem_ant)}</td>"
+                    f"<td style='padding:8px 10px;border:1px solid #CBD5E1;font-size:11px;color:#0F172A;white-space:nowrap;'>{esc(rot_txt)}</td>"
                 )
             for d_idx in range(7):
                 c = r[d_idx]
                 bg, fg, _ = get_cell_colors(c)
                 lock_icon = " 🔒" if c.get("locked") else ""
+                cap_tag = " <span style='background:#0369A1;color:#FFFFFF;font-size:9px;padding:1px 4px;border-radius:3px;vertical-align:middle;'>CAP</span>" if c.get("is_cap") else ""
                 has_err = any(i["emp_id"] == e["id"] and i["day_idx"] == d_idx for i in issues)
                 cell_border = "2px solid #DC2626" if has_err else "1px solid #CBD5E1"
-                txt = c.get("raw") or "—"
+                txt = esc(c.get("raw") or "—")
                 tr_cells += (
                     f"<td style='min-width:146px;height:42px;padding:9px 12px;border:{cell_border};"
                     f"background:{bg};color:{fg};font-weight:800;font-size:14px;text-align:center;"
-                    f"font-family:system-ui,-apple-system,sans-serif;white-space:nowrap;'>{txt}{lock_icon}</td>"
+                    f"font-family:system-ui,-apple-system,sans-serif;white-space:nowrap;'>{txt}{cap_tag}{lock_icon}</td>"
                 )
             rows_html_list.append(f"<tr>{tr_cells}</tr>")
 
@@ -1797,7 +2286,7 @@ with tab1:
             render_inline_week_cell_editor("t1_ed", active_week, employees, role_configs, is_preview_draft=False)
 
         if issues:
-            st.subheader("Alertas activas de esta semana")
+            st.subheader(f"Alertas activas de esta semana ({len(issues)})")
             for iss in issues:
                 st.warning(iss["msg"])
 
@@ -1806,7 +2295,7 @@ with tab2:
         render_no_active_week_reminder("Rotación y Descansos")
     else:
         st.subheader("Análisis de Días para Descanso (L) y Rotación Tras Días Libres")
-        st.caption("Rota la nueva semana, ajusta turnos si lo necesitas y guarda los cambios para verlos en la pantalla principal.")
+        st.caption("Rota la nueva semana, ajusta turnos si lo necesitas, valida alertas antes de publicar y guarda los cambios.")
 
         base_week_ref = weeks[-1]
         base_sig = json.dumps({
@@ -1819,7 +2308,7 @@ with tab2:
             "offset": st.session_state["preview_seed_offset"],
         }, sort_keys=True, default=str)
 
-        if st.session_state["preview_draft_sig"] != base_sig or st.session_state["preview_draft_week"] is None:
+        if st.session_state["preview_draft_week"] is None:
             gen_pw, _gen_at = generate_next_week(
                 base_week_ref,
                 employees,
@@ -1827,9 +2316,31 @@ with tab2:
                 rules,
                 scheduled_novedades=st.session_state["scheduled_novedades"],
                 seed_offset=st.session_state["preview_seed_offset"],
+                history_weeks=weeks,
             )
             st.session_state["preview_draft_week"] = gen_pw
             st.session_state["preview_draft_sig"] = base_sig
+            st.session_state["preview_dirty"] = False
+        elif st.session_state["preview_draft_sig"] != base_sig:
+            if st.session_state.get("preview_dirty"):
+                warn_c1, warn_c2 = st.columns([3.5, 1.5])
+                warn_c1.warning("Tienes ediciones manuales en la propuesta actual y cambiaron reglas o novedades. Se conservaron tus cambios manuales.")
+                if warn_c2.button("Regenerar propuesta (descartar cambios)", key="t2_force_regen"):
+                    st.session_state["preview_draft_week"] = None
+                    st.session_state["preview_dirty"] = False
+                    st.rerun()
+            else:
+                gen_pw, _gen_at = generate_next_week(
+                    base_week_ref,
+                    employees,
+                    role_configs,
+                    rules,
+                    scheduled_novedades=st.session_state["scheduled_novedades"],
+                    seed_offset=st.session_state["preview_seed_offset"],
+                    history_weeks=weeks,
+                )
+                st.session_state["preview_draft_week"] = gen_pw
+                st.session_state["preview_draft_sig"] = base_sig
 
         preview_week = st.session_state["preview_draft_week"]
         act_range_lbl = format_week_date_range(active_week["start_date"])
@@ -1848,12 +2359,34 @@ with tab2:
         is_preview = mode_choice == mode_opt_preview
 
         p1, p2, p3, p4, p5 = st.columns([1.0, 1.0, 1.2, 1.4, 1.8])
-        rules["min_work_between_off"] = int(p1.number_input("Mín. días trabajados entre L", 3, 6, value=int(rules["min_work_between_off"]), key="t2_min_work"))
-        rules["max_consecutive"] = int(p2.number_input("Máx. días seguidos sin descanso", 5, 10, value=int(rules["max_consecutive"]), key="t2_max_cons"))
+        p1.number_input(
+            "Mín. días trabajados entre L",
+            3,
+            6,
+            value=int(rules["min_work_between_off"]),
+            key="t2_min_work",
+            on_change=sync_rule_callback,
+            args=("min_work_between_off", "t2_min_work", "t4_min_work"),
+        )
+        p2.number_input(
+            "Máx. días seguidos sin descanso",
+            5,
+            10,
+            value=int(rules["max_consecutive"]),
+            key="t2_max_cons",
+            on_change=sync_rule_callback,
+            args=("max_consecutive", "t2_max_cons", "t4_max_cons"),
+        )
         with p3:
             st.write("")
             st.write("")
-            rules["rotate_after_off"] = st.checkbox("Rotar turno después de L", value=bool(rules["rotate_after_off"]), key="t2_rot")
+            st.checkbox(
+                "Rotar turno después de L",
+                value=bool(rules["rotate_after_off"]),
+                key="t2_rot",
+                on_change=sync_rule_callback,
+                args=("rotate_after_off", "t2_rot", "t4_rot_off"),
+            )
 
         with p4:
             st.write("")
@@ -1872,12 +2405,15 @@ with tab2:
                             rules,
                             scheduled_novedades=st.session_state["scheduled_novedades"],
                             seed_offset=cand_off,
+                            history_weeks=weeks,
                         )
                         if json.dumps(cand_w["assignments"], sort_keys=True) != curr_sig:
                             chosen_off = cand_off
                             break
                     st.session_state["preview_seed_offset"] = chosen_off
                     st.session_state["preview_draft_sig"] = None
+                    st.session_state["preview_draft_week"] = None
+                    st.session_state["preview_dirty"] = False
                     st.rerun()
             else:
                 if st.button("🔄 Re-rotar Semana Actual", key="t2_rerotate_active_btn", use_container_width=True):
@@ -1895,13 +2431,15 @@ with tab2:
                     for e in employees if e["activo"]
                 )
                 if st.button(f"💾 Guardar {preview_week['label']}", type="primary", key="t2_save_preview_btn", use_container_width=True):
+                    push_undo(f"Guardar {preview_week['label']}")
                     saved_week = copy.deepcopy(preview_week)
                     st.session_state["weeks"].append(saved_week)
                     st.session_state["active_week_idx"] = len(st.session_state["weeks"]) - 1
                     st.session_state["preview_seed_offset"] = 0
                     st.session_state["preview_draft_week"] = None
                     st.session_state["preview_draft_sig"] = None
-                    st.success(f"¡Listo! '{saved_week['label']}' se guardó con {preview_at_cnt} turno(s) AT y ya es la Semana Activa en la pestaña 'Horario Semanal'.")
+                    st.session_state["preview_dirty"] = False
+                    st.success(f"¡Listo! '{saved_week['label']}' se guardó con {preview_at_cnt} turno(s) AT y ya es la Semana Activa en 'Horario Semanal'.")
                     st.rerun()
 
         sched_novs = st.session_state["scheduled_novedades"]
@@ -1914,13 +2452,16 @@ with tab2:
                     bg_n, fg_n, bd_n = get_novedad_badge_colors(nov["tipo"])
                     nc1.markdown(
                         f"<div style='padding:6px 10px;border-radius:6px;background:{bg_n};color:{fg_n};border:1px solid {bd_n};font-size:12px;'>"
-                        f"<strong>{emp_str}</strong> · <strong>{nov['tipo']}</strong> · {nov['start_date']} → {nov['end_date']}"
+                        f"<strong>{esc(emp_str)}</strong> · <strong>{esc(nov['tipo'])}</strong> · {esc(nov['start_date'])} → {esc(nov['end_date'])}"
                         "</div>",
                         unsafe_allow_html=True,
                     )
                     if nc2.button("Quitar", key=f"t2_del_nov_{idx_n}"):
+                        push_undo("Quitar novedad")
                         st.session_state["scheduled_novedades"].pop(idx_n)
                         st.session_state["preview_draft_sig"] = None
+                        if not st.session_state.get("preview_dirty"):
+                            st.session_state["preview_draft_week"] = None
                         st.rerun()
             else:
                 st.info("No hay novedades programadas. Regístralas abajo para que queden bloqueadas en la siguiente semana.")
@@ -1931,7 +2472,21 @@ with tab2:
 
         with st.expander(f"✏️ Ajustar manualmente un turno o día libre en {'la Nueva Semana Propuesta' if is_preview else 'la Semana Actual'} ({format_week_date_range(eval_curr['start_date'])})"):
             render_inline_week_cell_editor("t2_ed", eval_curr, employees, role_configs, is_preview_draft=is_preview)
+            if is_preview and st.button("Auto-cubrir AT sobre propuesta editada", key="t2_preview_at_btn"):
+                nw_p, cnt_p = auto_assign_at(
+                    eval_curr,
+                    employees,
+                    role_configs,
+                    rules,
+                    eval_prev,
+                    equity_stats=compute_employee_equity(weeks, employees),
+                )
+                st.session_state["preview_draft_week"] = nw_p
+                st.session_state["preview_dirty"] = True
+                st.success(f"Reasignados {cnt_p} turno(s) AT en la propuesta.")
+                st.rerun()
 
+        eval_issues = validate_schedule(eval_curr, employees, role_configs, rules, eval_prev)
         analyses = analyze_rotation(eval_curr, eval_prev, employees, role_configs, rules)
         active_an = [a for a in analyses if a["rot_status"] != "ABSENCE"]
         valid_days = [a["days_before_off"] for a in active_an if a["days_before_off"] is not None]
@@ -1943,11 +2498,17 @@ with tab2:
         curr_range_txt = format_week_date_range(eval_curr["start_date"])
         compared_window_txt = f"{prev_range_txt} → {curr_range_txt}" if prev_range_txt else curr_range_txt
 
-        sm1, sm2, sm3, sm4 = st.columns(4)
+        sm1, sm2, sm3, sm4, sm5 = st.columns(5)
         sm1.metric("Ventana comparada", compared_window_txt)
         sm2.metric("Promedio días antes de L", f"{avg_days} días")
         sm3.metric("Rotaciones aplicadas", f"{rotated_cnt} / {len(active_an)}")
         sm4.metric("Intervalo fuera de rango", interval_bad)
+        sm5.metric("Alertas en vista", len(eval_issues))
+
+        if eval_issues:
+            with st.expander(f"⚠️ Ver {len(eval_issues)} alerta(s) detectadas en esta vista", expanded=False):
+                for iss in eval_issues:
+                    st.warning(iss["msg"])
 
         fc1, fc2 = st.columns([2, 2])
         cargo_an = fc1.selectbox("Filtrar cargo", ["TODOS"] + CARGOS_ORDEN, key="t2_cargo")
@@ -1969,6 +2530,12 @@ with tab2:
             for d, c in enumerate(cells):
                 bg, fg, brd = get_cell_colors(c)
                 b = c.get("base", "")
+                tags = []
+                if c.get("is_at"):
+                    tags.append("AT")
+                if c.get("is_cap"):
+                    tags.append("CAP")
+                tag_str = "/".join(tags)
                 if b == "L":
                     line1, line2 = "LIBRE", ""
                 elif b == "VACACIONES":
@@ -1982,18 +2549,18 @@ with tab2:
                 elif "-" in b:
                     p1_h, p2_h = b.split("-", 1)
                     line1 = p1_h
-                    line2 = f"-{p2_h}" + (" AT" if c.get("is_at") else "")
+                    line2 = f"-{p2_h}" + (f" {tag_str}" if tag_str else "")
                 else:
                     line1 = b[:6] if b else "—"
-                    line2 = "AT" if c.get("is_at") else ""
+                    line2 = tag_str
                 day_dt_str = format_short_date(add_days_iso(week_start_iso, d)) if week_start_iso else ""
                 day_hdr_str = f"{SHORT_DAYS_ES[d]} {day_dt_str}" if day_dt_str else SHORT_DAYS_ES[d]
-                sub_html = f"<div style='font-size:10px;opacity:0.95;font-weight:700;margin-top:1px;'>{line2}</div>" if line2 else ""
+                sub_html = f"<div style='font-size:10px;opacity:0.95;font-weight:700;margin-top:1px;'>{esc(line2)}</div>" if line2 else ""
                 boxes.append(
-                    f"<div title='{DAYS_ES[d]} {day_dt_str}: {c.get('raw', '')}' style='min-width:70px;padding:5px 4px;border-radius:5px;"
+                    f"<div title='{esc(DAYS_ES[d])} {esc(day_dt_str)}: {esc(c.get('raw', ''))}' style='min-width:70px;padding:5px 4px;border-radius:5px;"
                     f"background:{bg};color:{fg};border:1px solid {brd};text-align:center;font-family:monospace;line-height:1.15;'>"
-                    f"<div style='font-size:10px;opacity:0.85;font-weight:700;margin-bottom:2px;white-space:nowrap;'>{day_hdr_str}</div>"
-                    f"<div style='font-size:11px;font-weight:800;'>{line1}</div>"
+                    f"<div style='font-size:10px;opacity:0.85;font-weight:700;margin-bottom:2px;white-space:nowrap;'>{esc(day_hdr_str)}</div>"
+                    f"<div style='font-size:11px;font-weight:800;'>{esc(line1)}</div>"
                     f"{sub_html}"
                     "</div>"
                 )
@@ -2002,14 +2569,14 @@ with tab2:
         th2 = "padding:9px 10px;border:1px solid #CBD5E1;background:#F1F5F9;color:#0F172A;font-size:12px;text-align:left;white-space:nowrap;"
         prev_badge_html = (
             f"<span style='margin-left:8px;background:#E2E8F0;color:#1E293B;padding:2px 7px;border-radius:4px;"
-            f"font-family:monospace;font-size:11px;font-weight:700;'>{prev_range_txt}</span>"
+            f"font-family:monospace;font-size:11px;font-weight:700;'>{esc(prev_range_txt)}</span>"
             if prev_range_txt
             else ""
         )
         curr_title_txt = "Nueva Semana Propuesta" if is_preview else "Semana Actual"
         curr_badge_html = (
             f"<span style='margin-left:8px;background:#E0F2FE;color:#0C4A6E;padding:2px 7px;border-radius:4px;"
-            f"font-family:monospace;font-size:11px;font-weight:700;'>{curr_range_txt}</span>"
+            f"font-family:monospace;font-size:11px;font-weight:700;'>{esc(curr_range_txt)}</span>"
         )
 
         comp_rows = []
@@ -2026,12 +2593,12 @@ with tab2:
             curr_strip = strip_html(a["curr_cells"], curr_start_iso)
             comp_rows.append(
                 "<tr>"
-                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;min-width:190px;'><div style='font-weight:600;'>{e['codigo']} {e['nombre']}</div><div style='font-size:11px;color:#64748B;'>{e['cargo']}</div></td>"
+                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;min-width:190px;'><div style='font-weight:600;'>{esc(e['codigo'])} {esc(e['nombre'])}</div><div style='font-size:11px;color:#64748B;'>{esc(e['cargo'])}</div></td>"
                 f"<td style='padding:8px 10px;border:1px solid #E2E8F0;min-width:540px;'>{prev_strip}</td>"
                 f"<td style='padding:8px 10px;border:1px solid #E2E8F0;min-width:540px;'>{curr_strip}</td>"
-                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;text-align:center;font-weight:700;color:{days_color};white-space:nowrap;'>{days_txt}</td>"
-                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;text-align:center;font-weight:700;color:{hrs_color};white-space:nowrap;'>{hrs_txt}</td>"
-                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;color:{rot_color};min-width:220px;'>{a['rot_detail']}</td>"
+                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;text-align:center;font-weight:700;color:{days_color};white-space:nowrap;'>{esc(days_txt)}</td>"
+                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;text-align:center;font-weight:700;color:{hrs_color};white-space:nowrap;'>{esc(hrs_txt)}</td>"
+                f"<td style='padding:8px 10px;border:1px solid #E2E8F0;color:{rot_color};min-width:220px;'>{esc(a['rot_detail'])}</td>"
                 "</tr>"
             )
 
@@ -2066,12 +2633,12 @@ with tab3:
                 status_txt = f"Falta {item['missing']}" if item["missing"] > 0 else "Cubierto"
                 direct_html = "".join(
                     f"<div style='padding:4px 7px;margin:3px 0;border-radius:4px;background:#EFF6FF;border:1px solid #BFDBFE;font-size:12px;'>"
-                    f"<strong>{m['codigo']}</strong> — {m['nombre']} <span style='color:#1D4ED8;font-size:10px;font-weight:700;'>[Técnico]</span></div>"
+                    f"<strong>{esc(m['codigo'])}</strong> — {esc(m['nombre'])} <span style='color:#1D4ED8;font-size:10px;font-weight:700;'>[Técnico]</span></div>"
                     for m in item["direct_members"]
                 )
                 at_html = "".join(
                     f"<div style='padding:4px 7px;margin:3px 0;border-radius:4px;background:#FDF2F8;border:1px solid #FBCFE8;font-size:12px;'>"
-                    f"<strong>{m['codigo']}</strong> — {m['nombre']} <span style='color:#9E3889;font-size:10px;font-weight:700;'>[AT]</span></div>"
+                    f"<strong>{esc(m['codigo'])}</strong> — {esc(m['nombre'])} <span style='color:#9E3889;font-size:10px;font-weight:700;'>[AT]</span></div>"
                     for m in item["at_members"]
                 )
                 empty_html = "<div style='color:#94A3B8;font-size:12px;margin-top:6px;'>Sin cobertura asignada</div>"
@@ -2080,10 +2647,10 @@ with tab3:
                 card_cov = (
                     "<div style='border:1px solid #CBD5E1;border-radius:8px;padding:12px;background:#FFFFFF;height:100%;'>"
                     f"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;'>"
-                    f"<strong style='font-size:14px;color:#0F172A;'>{item['shift_code']}</strong>"
-                    f"<span style='background:{status_bg};color:{status_fg};padding:2px 8px;border-radius:5px;font-size:11px;font-weight:700;'>{item['total_assigned']}/{item['target']} · {status_txt}</span>"
+                    f"<strong style='font-size:14px;color:#0F172A;'>{esc(item['shift_code'])}</strong>"
+                    f"<span style='background:{status_bg};color:{status_fg};padding:2px 8px;border-radius:5px;font-size:11px;font-weight:700;'>{item['total_assigned']}/{item['target']} · {esc(status_txt)}</span>"
                     "</div>"
-                    f"<div style='font-size:11px;color:#64748B;margin-bottom:8px;'>{rule_badge}</div>"
+                    f"<div style='font-size:11px;color:#64748B;margin-bottom:8px;'>{esc(rule_badge)}</div>"
                     f"{members_block}"
                     "</div>"
                 )
@@ -2112,6 +2679,26 @@ with tab3:
                 row_d[SHORT_DAYS_ES[d]] = f"{tot_a}/{t} [{codes_str}]"
             tech_rows.append(row_d)
         st.dataframe(pd.DataFrame(tech_rows), use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("Balance de Equidad Acumulada (Semanas Cargadas)")
+        eq_all = compute_employee_equity(weeks, employees)
+        eq_rows = [
+            {
+                "Código": e["codigo"],
+                "Nombre": e["nombre"],
+                "Cargo": e["cargo"],
+                "L en Sáb/Dom": eq_all[e["id"]]["weekend_offs"],
+                "Total L": eq_all[e["id"]]["total_offs"],
+                "Turnos Nocturnos": eq_all[e["id"]]["night_shifts"],
+                "Apoyos AT": eq_all[e["id"]]["at_shifts"],
+            }
+            for e in sorted(
+                [x for x in employees if x["activo"]],
+                key=lambda x: (CARGOS_ORDEN.index(x["cargo"]) if x["cargo"] in CARGOS_ORDEN else 99, x["nombre"]),
+            )
+        ]
+        st.dataframe(pd.DataFrame(eq_rows), use_container_width=True, hide_index=True)
 
         st.divider()
         st.subheader("Tareas Sin Cubrir según Meta Diaria (Lun–Vie / Sáb / Dom)")
@@ -2150,31 +2737,92 @@ with tab4:
             bg_n, fg_n, bd_n = get_novedad_badge_colors(nov["tipo"])
             c_n1.markdown(
                 f"<div style='padding:6px 10px;border-radius:6px;background:{bg_n};color:{fg_n};border:1px solid {bd_n};font-size:12px;'>"
-                f"<strong>{emp_str}</strong> · <strong>{nov['tipo']}</strong> · {nov['start_date']} → {nov['end_date']}"
+                f"<strong>{esc(emp_str)}</strong> · <strong>{esc(nov['tipo'])}</strong> · {esc(nov['start_date'])} → {esc(nov['end_date'])}"
                 "</div>",
                 unsafe_allow_html=True,
             )
             if c_n2.button("Eliminar", key=f"t4_del_nov_{idx_n}"):
+                push_undo("Eliminar novedad")
                 st.session_state["scheduled_novedades"].pop(idx_n)
                 st.rerun()
 
     st.divider()
-    st.subheader("Reglas Automáticas de Descanso y Rotación")
+    st.subheader("Reglas Automáticas de Descanso, Equidad y Rotación")
     r1, r2, r3 = st.columns(3)
-    rules["min_rest_between"] = int(r1.number_input("Descanso mínimo entre turnos (h)", 8, 16, value=int(rules["min_rest_between"]), key="t4_min_rest_between"))
-    rules["min_rest_off"] = int(r2.number_input("Descanso en Día Libre L (h)", 12, 48, value=int(rules["min_rest_off"]), key="t4_min_rest_off"))
-    rules["min_work_between_off"] = int(r3.number_input("Mín. días trabajados entre descansos", 3, 6, value=int(rules["min_work_between_off"]), key="t4_min_work"))
+    r1.number_input(
+        "Descanso mínimo entre turnos (h)",
+        8,
+        16,
+        value=int(rules["min_rest_between"]),
+        key="t4_min_rest_between",
+        on_change=sync_rule_callback,
+        args=("min_rest_between", "t4_min_rest_between"),
+    )
+    r2.number_input(
+        "Descanso en Día Libre L (h)",
+        12,
+        48,
+        value=int(rules["min_rest_off"]),
+        key="t4_min_rest_off",
+        on_change=sync_rule_callback,
+        args=("min_rest_off", "t4_min_rest_off"),
+    )
+    r3.number_input(
+        "Mín. días trabajados entre descansos",
+        3,
+        6,
+        value=int(rules["min_work_between_off"]),
+        key="t4_min_work",
+        on_change=sync_rule_callback,
+        args=("min_work_between_off", "t4_min_work", "t2_min_work"),
+    )
 
     r4, r5, r6 = st.columns(3)
-    rules["max_consecutive"] = int(r4.number_input("Máx. días seguidos sin descanso", 5, 10, value=int(rules["max_consecutive"]), key="t4_max_cons"))
+    r4.number_input(
+        "Máx. días seguidos sin descanso",
+        5,
+        10,
+        value=int(rules["max_consecutive"]),
+        key="t4_max_cons",
+        on_change=sync_rule_callback,
+        args=("max_consecutive", "t4_max_cons", "t2_max_cons"),
+    )
     with r5:
         st.write("")
         st.write("")
-        rules["rotate_after_off"] = st.checkbox("Rotar turno después del Día Libre (L)", value=bool(rules["rotate_after_off"]), key="t4_rot_off")
+        st.checkbox(
+            "Rotar turno después del Día Libre (L)",
+            value=bool(rules["rotate_after_off"]),
+            key="t4_rot_off",
+            on_change=sync_rule_callback,
+            args=("rotate_after_off", "t4_rot_off", "t2_rot"),
+        )
     with r6:
         st.write("")
         st.write("")
-        rules["auto_assign_at"] = st.checkbox("Auto-asignar cobertura AT al generar semana", value=bool(rules["auto_assign_at"]), key="t4_auto_at")
+        st.checkbox(
+            "Auto-asignar cobertura AT al generar semana",
+            value=bool(rules["auto_assign_at"]),
+            key="t4_auto_at",
+            on_change=sync_rule_callback,
+            args=("auto_assign_at", "t4_auto_at"),
+        )
+
+    r7, r8 = st.columns(2)
+    r7.checkbox(
+        "Evitar asignar apoyo AT en días de capacitación (CAP)",
+        value=bool(rules.get("avoid_at_on_cap", True)),
+        key="t4_avoid_at_cap",
+        on_change=sync_rule_callback,
+        args=("avoid_at_on_cap", "t4_avoid_at_cap"),
+    )
+    r8.checkbox(
+        "Priorizar equidad multi-semana (fines de semana L, noches y AT)",
+        value=bool(rules.get("use_equity", True)),
+        key="t4_use_eq",
+        on_change=sync_rule_callback,
+        args=("use_equity", "t4_use_eq"),
+    )
 
     st.divider()
     st.subheader("Gestión de Turnos, Orden de Rotación y Meta Diaria por Cargo")
@@ -2307,26 +2955,33 @@ with tab4:
             st.rerun()
 
 with tab5:
-    st.subheader("Cargar Programación como Semana Activa (Excel o Pegado)")
-    st.caption("Cuando subas un archivo o pegues la tabla de Excel aquí, quedará establecida automáticamente como tu Semana Activa.")
-    imp_date = st.date_input("Lunes de inicio de la semana importada", value=dt.date.fromisoformat(current_monday_iso()))
+    st.subheader("Cargar Programación (Excel o Pegado)")
+    st.caption("Puedes agregar una semana manteniendo tu historial y directorio, o iniciar desde cero.")
+
+    imp_c1, imp_c2 = st.columns([1.4, 2.6])
+    imp_date = imp_c1.date_input("Lunes de inicio de la semana importada", value=dt.date.fromisoformat(current_monday_iso()))
     imp_iso = imp_date.strftime("%Y-%m-%d")
+    imp_mode = imp_c2.radio(
+        "Modo de importación",
+        [
+            "Agregar / actualizar semana (conservar historial y directorio)",
+            "Reemplazar todo e iniciar desde cero",
+        ],
+        index=0 if has_weeks else 1,
+        horizontal=True,
+        key="t5_imp_mode",
+    )
+    merge_mode = imp_mode.startswith("Agregar")
 
     col_up, col_paste = st.columns(2)
     with col_up:
         st.markdown("**Opción 1: Subir archivo Excel (.xlsx / .xlsm / .xls)**")
         up_file = st.file_uploader("Sube un archivo Excel con columnas CODIGO, NOMBRE, CARGO y los 7 días", type=["xlsx", "xlsm", "xls"])
-        if up_file is not None and st.button("Cargar archivo Excel como Semana Activa", type="primary"):
+        if up_file is not None and st.button("Cargar archivo Excel", type="primary"):
             try:
                 df_in = pd.read_excel(up_file)
                 new_emps, new_week = parse_dataframe_to_roster(df_in, imp_iso)
-                st.session_state["employees"] = new_emps
-                st.session_state["weeks"] = [new_week]
-                st.session_state["active_week_idx"] = 0
-                st.session_state["rerotate_offset"] = 0
-                st.session_state["preview_seed_offset"] = 0
-                st.session_state["preview_draft_week"] = None
-                st.session_state["preview_draft_sig"] = None
+                commit_imported_roster(new_emps, new_week, merge_history=merge_mode)
                 st.success(f"Cargados {len(new_emps)} colaboradores. '{new_week['label']}' es ahora tu Semana Activa.")
                 st.rerun()
             except Exception as exc:
@@ -2335,24 +2990,49 @@ with tab5:
     with col_paste:
         st.markdown("**Opción 2: Pegar celdas desde Excel (Ctrl + C / Ctrl + V)**")
         pasted = st.text_area("Pega aquí desde CODIGO hasta DOMINGO", height=180, placeholder="CODIGO\tNOMBRE\tCARGO\tLUNES\tMARTES\tMIÉRCOLES\tJUEVES\tVIERNES\tSÁBADO\tDOMINGO\n12896\tAlexis Mojica\tAnalista de Operaciones\t...")
-        if st.button("Cargar tabla pegada como Semana Activa", type="primary"):
+        if st.button("Cargar tabla pegada", type="primary"):
             try:
                 new_emps, new_week = parse_pasted_text_to_roster(pasted, imp_iso)
-                st.session_state["employees"] = new_emps
-                st.session_state["weeks"] = [new_week]
-                st.session_state["active_week_idx"] = 0
-                st.session_state["rerotate_offset"] = 0
-                st.session_state["preview_seed_offset"] = 0
-                st.session_state["preview_draft_week"] = None
-                st.session_state["preview_draft_sig"] = None
+                commit_imported_roster(new_emps, new_week, merge_history=merge_mode)
                 st.success(f"Cargados {len(new_emps)} colaboradores desde texto pegado. '{new_week['label']}' es ahora tu Semana Activa.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Error al interpretar texto pegado: {exc}")
 
     st.divider()
+    st.subheader("Respaldo Completo del Espacio de Trabajo (.json) y Plantilla")
+    st.caption("Guarda todas tus semanas, metas, reglas, novedades y directorio en un archivo .json para no perder datos entre sesiones.")
+    bk1, bk2, bk3 = st.columns([1.4, 1.4, 2.2])
+    with bk1:
+        st.download_button(
+            "⬇️ Descargar respaldo (.json)",
+            data=export_workspace_json_bytes(),
+            file_name=f"Respaldo_Turnos_{dt.date.today().isoformat()}.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+    with bk2:
+        st.download_button(
+            "📄 Plantilla Excel vacía (.xlsx)",
+            data=export_empty_template_bytes(),
+            file_name="Plantilla_Horarios.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+    with bk3:
+        up_json = st.file_uploader("Restaurar respaldo (.json)", type=["json"], key="t5_up_json")
+        if up_json is not None and st.button("Restaurar respaldo JSON ahora", type="primary", key="t5_restore_json_btn"):
+            try:
+                import_workspace_json_bytes(up_json.getvalue())
+                st.success("Respaldo restaurado correctamente.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Error al leer respaldo JSON: {exc}")
+
+    st.divider()
     c_seed, c_reset = st.columns(2)
     if c_seed.button("Cargar plantilla de ejemplo (opcional)", key="t5_load_seed", use_container_width=True):
+        push_undo("Cargar ejemplo")
         st.session_state["employees"] = copy.deepcopy(SEED_EMPLOYEES)
         st.session_state["weeks"] = [seed_week()]
         st.session_state["active_week_idx"] = 0
@@ -2360,11 +3040,14 @@ with tab5:
         st.session_state["preview_seed_offset"] = 0
         st.session_state["preview_draft_week"] = None
         st.session_state["preview_draft_sig"] = None
+        st.session_state["preview_dirty"] = False
         st.success("Se cargó la semana de ejemplo como Semana Activa.")
         st.rerun()
     if c_reset.button("Restaurar turnos y reglas por defecto", key="t5_reset_defaults", use_container_width=True):
         st.session_state["role_configs"] = copy.deepcopy(DEFAULT_ROLE_CONFIGS)
         st.session_state["rules"] = copy.deepcopy(DEFAULT_RULES)
         st.session_state["preview_draft_sig"] = None
+        st.session_state["preview_draft_week"] = None
+        st.session_state["preview_dirty"] = False
         st.success("Reglas y turnos por defecto restaurados.")
         st.rerun()
